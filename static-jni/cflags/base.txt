@@ -1,0 +1,31 @@
+# Extra C flags appended to every static-archive translation unit on EVERY
+# platform and target. One flag per line; blank lines and `#`-comment lines
+# are ignored.
+#
+# Read by static-jni/scripts/stage-natives.sh and threaded into Makefile.static
+# via the USER_CFLAGS make variable.
+#
+# Sibling files in this directory layer on top of base.txt:
+#   linux.txt / darwin.txt / openbsd.txt / freebsd.txt / windows.txt — per-OS
+#   amd64.txt / arm64.txt / riscv64.txt                               — per-arch
+# The script picks the matching OS and arch file based on the build profile;
+# all matching files are concatenated in order: base → os → arch.
+
+# ThinLTO across the archive — emit each .o as LLVM bitcode so the consumer's
+# final link can re-LTO + dead-strip across zstd + their own code. Requires
+# llvm-ar / llvm-ranlib (the archive needs an `__.SYMDEF` index over bitcode).
+-flto=thin
+
+# Per-function and per-data sections so the consumer's --gc-sections can drop
+# unused code/data at final-link time.
+-ffunction-sections
+-fdata-sections
+
+# Stack-smashing protection for any function that takes addressable locals.
+-fstack-protector-strong
+
+# Silence clang's -Wunused-command-line-argument warning. Some compile-only
+# conftests (e.g. autotools-style probes) pass link-only flags; without this
+# clang -Werror flips them into fatal errors. -Qunused-arguments is the
+# canonical clang spelling for -Wno-unused-command-line-argument.
+-Qunused-arguments

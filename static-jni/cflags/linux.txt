@@ -1,0 +1,25 @@
+# Linux-only C flags — appended after cflags/base.txt for any build that
+# targets Linux (linux / linux-aarch64 / linux-riscv64 profiles). Apple's
+# clang does not implement these, so they have to live outside base.txt.
+
+# Emit per-basic-block sections so the consumer's linker can reorder/discard
+# at finer granularity than per-function. Linux ELF only — clang errors out
+# with 'unsupported option' on darwin/arm64.
+-fbasic-block-sections=all
+
+# Probe + clobber the unallocated stack to defeat Stack Clash attacks. clang
+# implements this for Linux/{x86,x86_64,riscv} and Linux/aarch64; Apple's
+# clang does not enable the codegen on darwin.
+-fstack-clash-protection
+
+# Force LLD as the linker. Required on Alpine + clang22 + ThinLTO: the
+# default linker clang picks up is binutils-ld (Alpine's compiler-rt
+# config), which can't read bitcode .o members from .a archives. lld
+# handles bitcode natively. Apple's clang on darwin uses Apple's
+# `ld -bitcode_bundle`-aware linker so this flag belongs to Linux only.
+#
+# Note: this only affects link-time tools; the static-archive Makefile
+# itself doesn't link, but USER_CFLAGS flow into both compile and any
+# downstream consumer's link. Harmless when the archive is later linked
+# on a non-LLD host because the flag only applies to clang-driven links.
+-fuse-ld=lld

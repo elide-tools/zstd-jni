@@ -1,0 +1,173 @@
+# Makefile.static — build libzstd-jni.a for one target.
+#
+# Lives outside src/ so it doesn't pollute upstream-bound diffs. Invoked by
+# static-jni/scripts/stage-natives.sh, which threads cflags/*.txt into
+# USER_CFLAGS and overrides BUILD_DIR per classifier.
+#
+# Standalone usage (e.g. for ad-hoc local tests):
+#   cd static-jni
+#   make -f Makefile.static USER_CFLAGS="-flto=thin -ffunction-sections" \
+#                           BUILD_DIR=build/local
+#
+# Inputs:
+#   ../version                            — version string copied into output dir
+#   ../src/main/native/{,common,compress,decompress,dictBuilder,legacy}/*.[cS]
+#   ../jni/jni.h, jni_md.h                — fallback JNI headers (used when
+#                                            $JAVA_HOME isn't usable)
+#
+# Output:
+#   $(BUILD_DIR)/libzstd-jni.a            — the archive
+#   $(BUILD_DIR)/obj/**/*.o               — compiled object files
+
+# ---------------------------------------------------------------------------
+# Toolchain — overridable from `make` command line (always wins) or the
+# environment via `make -e`. We default to clang / llvm-ar / llvm-ranlib
+# because ThinLTO needs an archive whose symbol table indexes bitcode .o
+# members; llvm-ar handles that natively, while binutils' `ar` emits an
+# empty index for bitcode and the consumer's final link errors with
+# `member ... is not an object`.
+#
+# `?=` would not work here: GNU Make assigns `cc` and `ar` from origin
+# `default` (its built-in implicit rules), and `?=` only fires when origin
+# is `undefined`. Check origin explicitly so the default actually applies.
+# ---------------------------------------------------------------------------
+ifneq ($(filter undefined default,$(origin CC)),)
+  CC := clang
+endif
+ifneq ($(filter undefined default,$(origin AR)),)
+  AR := llvm-ar
+endif
+ifneq ($(filter undefined default,$(origin RANLIB)),)
+  RANLIB := llvm-ranlib
+endif
+
+# ---------------------------------------------------------------------------
+# Source tree.
+# ---------------------------------------------------------------------------
+ZSTD_JNI_ROOT ?= ..
+SRC_ROOT      := $(ZSTD_JNI_ROOT)/src/main/native
+JNI_HDR_ROOT  := $(ZSTD_JNI_ROOT)/jni
+VERSION_FILE  := $(ZSTD_JNI_ROOT)/version
+VERSION       := $(strip $(shell cat $(VERSION_FILE)))
+
+# Glob the same source layout as make_so.sh / build.sbt / CMakeLists.txt.
+SOURCES_C := \
+  $(wildcard $(SRC_ROOT)/*.c) \
+  $(wildcard $(SRC_ROOT)/legacy/*.c) \
+  $(wildcard $(SRC_ROOT)/common/*.c) \
+  $(wildcard $(SRC_ROOT)/compress/*.c) \
+  $(wildcard $(SRC_ROOT)/decompress/*.c) \
+  $(wildcard $(SRC_ROOT)/dictBuilder/*.c)
+
+# decompress/ ships a hand-written .S (huf_decompress_amd64.S) used on x86_64.
+# The assembler check inside the .S guards itself by arch, so it's safe to
+# always include — non-x86_64 targets just emit an empty .o.
+SOURCES_S := $(wildcard $(SRC_ROOT)/decompress/*.S)
+
+# ---------------------------------------------------------------------------
+# JNI header path detection.
+#   1. Honor $JAVA_HOME if it has include/jni.h.
+#   2. Else fall back to the headers shipped under jni/ (used by Windows
+#      cross-builds and any host without a JDK).
+# ---------------------------------------------------------------------------
+ifneq ($(JAVA_HOME),)
+  ifneq ($(wildcard $(JAVA_HOME)/include/jni.h),)
+    JAVA_INCLUDE := $(JAVA_HOME)/include
+  endif
+endif
+
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+  JNI_OS_INC := darwin
+else ifeq ($(UNAME_S),FreeBSD)
+  JNI_OS_INC := freebsd
+else ifeq ($(UNAME_S),OpenBSD)
+  JNI_OS_INC := openbsd
+else ifeq ($(UNAME_S),AIX)
+  JNI_OS_INC := aix
+else
+  JNI_OS_INC := linux
+endif
+
+ifneq ($(JAVA_INCLUDE),)
+  JNI_INCLUDE_FLAGS := -I$(JAVA_INCLUDE) -I$(JAVA_INCLUDE)/$(JNI_OS_INC)
+else
+  # Bundled headers (Windows-style jni.h + jni_md.h). No per-OS subdir.
+  JNI_INCLUDE_FLAGS := -I$(JNI_HDR_ROOT)
+endif
+
+# ---------------------------------------------------------------------------
+# CFLAGS.
+#   - Mandatory project flags first (must always be present).
+#   - USER_CFLAGS (from cflags/*.txt) appended last so callers can override
+#     optimisation levels etc. if they really need to.
+# ---------------------------------------------------------------------------
+PROJECT_CFLAGS := \
+  -std=c99 \
+  -O3 \
+  -fPIC \
+  -DZSTD_LEGACY_SUPPORT=4 \
+  -DZSTD_MULTITHREAD=1 \
+  $(JNI_INCLUDE_FLAGS) \
+  -I$(SRC_ROOT) \
+  -I$(SRC_ROOT)/common \
+  -I$(SRC_ROOT)/legacy
+
+USER_CFLAGS ?=
+
+ALL_CFLAGS := $(PROJECT_CFLAGS) $(USER_CFLAGS) $(CFLAGS)
+
+# ---------------------------------------------------------------------------
+# Output paths.
+# ---------------------------------------------------------------------------
+BUILD_DIR ?= build/static
+OBJ_DIR   := $(BUILD_DIR)/obj
+LIB       := $(BUILD_DIR)/libzstd-jni.a
+
+# Mirror SRC_ROOT's directory structure under OBJ_DIR/. patsubst preserves
+# legacy/, common/, compress/, decompress/, dictBuilder/ subdirs in the obj
+# tree, so two same-named .c files from different subdirs don't collide.
+OBJECTS := \
+  $(patsubst $(SRC_ROOT)/%.c,$(OBJ_DIR)/%.o,$(SOURCES_C)) \
+  $(patsubst $(SRC_ROOT)/%.S,$(OBJ_DIR)/%.o,$(SOURCES_S))
+
+# ---------------------------------------------------------------------------
+# Targets.
+# ---------------------------------------------------------------------------
+.PHONY: all clean print-config
+
+all: $(LIB)
+
+$(LIB): $(OBJECTS)
+	@mkdir -p $(dir $@)
+	$(AR) rcs $@ $(OBJECTS)
+	$(RANLIB) $@ || true
+	@echo "==> Built $@ (version $(VERSION))"
+
+$(OBJ_DIR)/%.o: $(SRC_ROOT)/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+$(OBJ_DIR)/%.o: $(SRC_ROOT)/%.S
+	@mkdir -p $(dir $@)
+	$(CC) $(ALL_CFLAGS) -c -o $@ $<
+
+clean:
+	rm -rf $(BUILD_DIR)
+
+# Diagnostic: print the resolved configuration. Useful when debugging cross
+# builds (e.g. `make -f Makefile.static print-config CC=aarch64-linux-gnu-gcc`).
+print-config:
+	@echo "VERSION       = $(VERSION)"
+	@echo "CC            = $(CC)"
+	@echo "AR            = $(AR)"
+	@echo "RANLIB        = $(RANLIB)"
+	@echo "JAVA_HOME     = $(JAVA_HOME)"
+	@echo "JAVA_INCLUDE  = $(JAVA_INCLUDE)"
+	@echo "JNI_OS_INC    = $(JNI_OS_INC)"
+	@echo "BUILD_DIR     = $(BUILD_DIR)"
+	@echo "USER_CFLAGS   = $(USER_CFLAGS)"
+	@echo "ALL_CFLAGS    = $(ALL_CFLAGS)"
+	@echo "SOURCES_C     = $(words $(SOURCES_C)) files"
+	@echo "SOURCES_S     = $(words $(SOURCES_S)) files"
+	@echo "OBJECTS       = $(words $(OBJECTS)) objects"
